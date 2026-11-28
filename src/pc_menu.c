@@ -630,10 +630,24 @@ void ngb_movie_playing(int playing)
 int ngb_movie_active(void) { return s_movie_ms && now_ms() - s_movie_ms < 200; }
 void ngb_boot_over(void) { s_boot = 0; }   /* the title is up */
 int ngb_menu_up_controls(void);   /* src/menu_mouse.c */
-/* The touch overlay uses the MENU profile for boot, menus, loading cards and movies. */
+/* The touch overlay's MENU profile (the classic Xbox layout: sticks, d-pad, A B X Y, Back, Start...) is for the game's
+ * real menus only: the title and main menu, pause, the settings pages and the controls' page (a menu runs in this frame
+ * or the two before: s_menu_now / s_menu_last, ngb_menu_up_controls), and the boot before the title.
+ *
+ * It used to follow every signal that "the screen is not play" -- a frame of few 3D draws (s_screen_2d), a movie, the
+ * event runner waiting -- and those come and go during cutscenes, stage transitions and loading, so the controls
+ * kept changing between the two layouts there. Those moments keep the GAMEPLAY layout now (and touch_pad.c holds each
+ * change back until it has lasted a moment). */
 int ngb_touch_menu_auto(void)
 {
-    return s_boot || s_menu_now || s_menu_last || s_screen_2d || ngb_movie_active() || ngb_menu_up_controls();
+    return s_boot || s_menu_now || s_menu_last || ngb_menu_up_controls();
+}
+
+/* A movie or an in-game event (the event runner's active state, the one cutscene_skip.c uses) is on: the touch overlay
+ * shows only Start there (to skip), nothing else. touch_pad.c holds the change back for a moment against flicker. */
+int ngb_touch_cutscene_auto(void)
+{
+    return ngb_movie_active() || MEM16(0x8D3A50) == 2;
 }
 
 /* NGB_MENUS_43=1: on a wide screen the game's 4:3 mode, play and the 2D screens, the console's 4:3 picture

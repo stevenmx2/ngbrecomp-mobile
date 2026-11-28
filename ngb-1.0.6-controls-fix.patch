@@ -1,0 +1,719 @@
+diff -ruN a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidManifest.xml
+--- a/packaging/android/AndroidManifest.xml	2026-11-28 00:53:58.000000000 -0300
++++ b/packaging/android/AndroidManifest.xml	2026-11-28 11:11:33.121068016 -0300
+@@ -2,8 +2,8 @@
+ <!-- Ninja Gaiden Black (static recompilation) for Android: SDL's activity running libmain.so (packaging/android/build.sh) -->
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     package="io.github.gamboozino.ngbrecomp"
+-    android:versionCode="1005"
+-    android:versionName="1.0.5-controls">
++    android:versionCode="1006"
++    android:versionName="1.0.6-controls">
+ 
+     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+diff -ruN a/src/pc_menu.c b/src/pc_menu.c
+--- a/src/pc_menu.c	2026-11-28 00:35:08.000000000 -0300
++++ b/src/pc_menu.c	2026-11-28 11:11:33.118762467 -0300
+@@ -630,20 +630,26 @@
+ int ngb_movie_active(void) { return s_movie_ms && now_ms() - s_movie_ms < 200; }
+ void ngb_boot_over(void) { s_boot = 0; }   /* the title is up */
+ int ngb_menu_up_controls(void);   /* src/menu_mouse.c */
+-/* In-game event/dialogue cards can still render a 3D backdrop, so the frame-count
+- * based 2D test does not catch them. State 2 is the event runner's active/waiting
+- * state (the same state consumed by cutscene_skip.c). */
+-static int ngb_cutscene_waiting(void)
++/* The touch overlay's MENU profile (the classic Xbox layout: sticks, d-pad, A B X Y, Back, Start...) is for the game's
++ * real menus only: the title and main menu, pause, the settings pages and the controls' page (a menu runs in this frame
++ * or the two before: s_menu_now / s_menu_last, ngb_menu_up_controls), and the boot before the title.
++ *
++ * It used to follow every signal that "the screen is not play" -- a frame of few 3D draws (s_screen_2d), a movie, the
++ * event runner waiting -- and those come and go during cutscenes, stage transitions and loading, so the controls
++ * kept changing between the two layouts there. Those moments keep the GAMEPLAY layout now (and touch_pad.c holds each
++ * change back until it has lasted a moment). */
++int ngb_touch_menu_auto(void)
+ {
+-    return MEM16(0x8D3A50) == 2;
++    return s_boot || s_menu_now || s_menu_last || ngb_menu_up_controls();
+ }
+-/* The touch overlay uses the MENU profile for boot, menus, loading cards and movies. */
+-int ngb_touch_menu_auto(void)
++
++/* A movie or an in-game event (the event runner's active state, the one cutscene_skip.c uses) is on: the touch overlay
++ * shows only Start there (to skip), nothing else. touch_pad.c holds the change back for a moment against flicker. */
++int ngb_touch_cutscene_auto(void)
+ {
+-    return s_boot || s_menu_now || s_menu_last || s_screen_2d || ngb_movie_active() ||
+-           ngb_menu_up_controls() || ngb_cutscene_waiting();
++    return ngb_movie_active() || MEM16(0x8D3A50) == 2;
+ }
+-
++
+ /* NGB_MENUS_43=1: on a wide screen the game's 4:3 mode, play and the 2D screens, the console's 4:3 picture
+  * in the middle of the screen (debugging; the widescreen mode otherwise). */
+ static int menus_43(void)
+diff -ruN a/src/touch_pad.c b/src/touch_pad.c
+--- a/src/touch_pad.c	2026-11-28 01:33:37.000000000 -0300
++++ b/src/touch_pad.c	2026-11-28 11:11:33.116084128 -0300
+@@ -110,6 +110,7 @@
+ static unsigned s_serial = 1;                 /* +1 each change of what the picture shows */
+ static int s_overlay_controller = -1;          /* renderer thread: redraw when gear-only mode changes */
+ static bool s_layout_menu = true, s_layout_ready;
++static bool s_cut;   /* a cutscene or movie: only Start is shown (GAMEPLAY profile) */
+ static bool s_layout_transition;
+ static int s_layout_from = 1;
+ static uint64_t s_layout_transition_ms;
+@@ -172,11 +173,12 @@
+     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+ }
+ 
++#define FADE_MS 180   /* the light fade-in of a profile's art when the controls change (MENU <-> GAMEPLAY) */
+ static float transition_progress(uint64_t now)
+ {
+     if (!s_layout_transition)
+         return 1.0f;
+-    float t = (float)(now - s_layout_transition_ms) / 230.0f;
++    float t = (float)(now - s_layout_transition_ms) / (float)FADE_MS;
+     if (t >= 1.0f)
+         return 1.0f;
+     if (t < 0.0f)
+@@ -351,7 +353,8 @@
+     float best_d = 1e9f;
+     for (int i = 0; i < NCTRL; i++) {
+         const Ctrl *c = &list[i];
+-        if ((!s_edit_mode && (!s_visible[menu][i] || i == GEAR)) || (s_edit_mode && c->r <= 0))
++        if ((!s_edit_mode && (!s_visible[menu][i] || i == GEAR || (s_cut && !menu && i != START))) ||
++            (s_edit_mode && c->r <= 0))
+             continue;
+         if (c->r <= 0)
+             continue;
+@@ -1086,6 +1089,8 @@
+ static bool d_edit_group_mode;
+ static float d_opacity[2][NCTRL];
+ static bool d_visible[2][NCTRL];
++static bool d_cut;
++#define CUT_HIDES(menu, i) (d_cut && !(menu) && (i) != START)
+ static bool d_editor_collapsed, d_grid_enabled, d_snap_enabled, d_editor_settings_open;
+ static int d_grid_size, d_edit_value_kind;
+ static uint64_t d_edit_value_until;
+@@ -1152,18 +1157,23 @@
+ /* An embedded picture by name, decoded the first time (drawing is one thread at a time: the presenter's lock) */
+ static const Sprite *sprite(const char *name)
+ {
+-    static struct { const char *name; Sprite s; } cache[SPRITE_CACHE_COUNT];
++    /* The key is a COPY of the name. It used to be the caller's pointer, and draw_dynamic() builds "<piece>_lit" in a
++     * stack buffer: every later lookup compared that same buffer with itself, always matched the first lit piece
++     * cached (X's), and so every button lit up with X's picture. */
++    static struct { char name[64]; bool used; Sprite s; } cache[SPRITE_CACHE_COUNT];
+     static const char *const classic[] = {
+         "button_a", "button_b", "button_x", "button_y", "button_black", "button_white",
+         "trigger_l", "trigger_r", "back", "start", "click_l", "click_r", "pad", "pad_lit", "nub", "nub_lit",
+         "dpad", "dpad_north_lit", "dpad_south_lit", "dpad_west_lit", "dpad_east_lit",
+     };
++    if (!name || strlen(name) >= sizeof cache[0].name)
++        return NULL;
+     int i;
+-    for (i = 0; i < SPRITE_CACHE_COUNT && cache[i].name && strcmp(cache[i].name, name); i++)
++    for (i = 0; i < SPRITE_CACHE_COUNT && cache[i].used && strcmp(cache[i].name, name); i++)
+         ;
+     if (i == SPRITE_CACHE_COUNT)
+         return NULL;
+-    if (!cache[i].name) {
++    if (!cache[i].used) {
+         const char *found = NULL;
+         for (int k = 0; k < ngb_touch_png_count; k++)
+             if (!strcmp(ngb_touch_pngs[k].name, name)) {
+@@ -1193,7 +1203,8 @@
+             }
+         }
+         if (found) {
+-            cache[i].name = found;
++            snprintf(cache[i].name, sizeof cache[i].name, "%s", name);
++            cache[i].used = true;
+             if (cache[i].s.px && cache[i].s.w > 0 && cache[i].s.h > 0)
+                 sprite_build_mips(&cache[i].s);
+         }
+@@ -1226,25 +1237,51 @@
+     }
+ }
+ 
+-/* Scale-aware trilinear sampling: low-pass mipmaps remove jagged edges on minified touch art. */
+-static void draw(const char *name, float cx, float cy, float bw, float bh, float a)
+-{
+-    const Sprite *sp = sprite(name);
+-    if (!sp || !sp->px || bw < 1 || bh < 1)
+-        return;
+-    int x0 = (int)floorf(cx - bw / 2), y0 = (int)floorf(cy - bh / 2), x1 = (int)ceilf(cx + bw / 2),
+-        y1 = (int)ceilf(cy + bh / 2);
++/* Scale-aware trilinear sampling: low-pass mipmaps remove jagged edges on minified touch art.
++ *
++ * Performance: the trilinear filter is slow (floats, two mip levels, per pixel) and used to run for every control
++ * that changed, on every frame a finger moved. A piece is now filtered ONCE per (picture, size) into a ready
++ * premultiplied BGRA bitmap kept in a small cache; drawing it afterwards is an integer blend. */
++typedef struct {
++    const Sprite *sp;
++    int w, h;
++    bool crisp;
++    uint32_t *px;   /* premultiplied, A<<24 | R<<16 | G<<8 | B, the layout of the overlay buffer */
++} Scaled;
++#define SCALED_CACHE_COUNT 192
++#define SCALED_CACHE_MAX_BYTES (64u << 20)
++static Scaled s_scaled[SCALED_CACHE_COUNT];
++static int s_scaled_n;
++static size_t s_scaled_bytes;
++
++static void scaled_cache_flush(void)
++{
++    for (int i = 0; i < s_scaled_n; i++)
++        free(s_scaled[i].px);
++    memset(s_scaled, 0, sizeof s_scaled);
++    s_scaled_n = 0;
++    s_scaled_bytes = 0;
++}
++
++static const Scaled *scaled_get(const Sprite *sp, int bw, int bh)
++{
++    for (int i = 0; i < s_scaled_n; i++)
++        if (s_scaled[i].sp == sp && s_scaled[i].w == bw && s_scaled[i].h == bh && s_scaled[i].crisp == s_crisp_menu_art)
++            return &s_scaled[i];
++    size_t bytes = sizeof(uint32_t) * (size_t)bw * (size_t)bh;
++    if (s_scaled_n == SCALED_CACHE_COUNT || s_scaled_bytes + bytes > SCALED_CACHE_MAX_BYTES)
++        scaled_cache_flush();   /* (drawing is one thread at a time: nothing holds a pointer into it) */
++    uint32_t *out = malloc(bytes);
++    if (!out)
++        return NULL;
+     float ratio = fmaxf((float)sp->w / bw, (float)sp->h / bh);
+     float lod = s_crisp_menu_art ? 0.0f : (ratio > 1.0f ? log2f(ratio) : 0.0f);
+     if (lod > sp->mip_count) lod = (float)sp->mip_count;
+     int level0 = (int)floorf(lod), level1 = level0 < sp->mip_count ? level0 + 1 : level0;
+     float blend = lod - level0;
+-    for (int y = y0 < 0 ? 0 : y0; y < y1 && y < s_h; y++)
+-        for (int x = x0 < 0 ? 0 : x0; x < x1 && x < s_w; x++) {
+-            float u = ((x + 0.5f) - (cx - bw / 2)) / bw * sp->w - 0.5f,
+-                  v = ((y + 0.5f) - (cy - bh / 2)) / bh * sp->h - 0.5f;
+-            if (u < -0.5f || v < -0.5f || u > sp->w - 0.5f || v > sp->h - 0.5f)
+-                continue;
++    for (int y = 0; y < bh; y++)
++        for (int x = 0; x < bw; x++) {
++            float u = ((x + 0.5f) / bw) * sp->w - 0.5f, v = ((y + 0.5f) / bh) * sp->h - 0.5f;
+             float acc[4], next[4];
+             sample_sprite(sp, level0, u, v, acc);
+             if (level1 != level0) {
+@@ -1252,15 +1289,55 @@
+                 for (int k = 0; k < 4; k++)
+                     acc[k] = acc[k] * (1.0f - blend) + next[k] * blend;
+             }
+-            if (acc[3] <= 0)
++            for (int k = 0; k < 4; k++)
++                acc[k] = acc[k] < 0 ? 0 : acc[k] > 1 ? 1 : acc[k];
++            out[(size_t)y * bw + x] = (uint32_t)(acc[2] * 255 + 0.5f) | (uint32_t)(acc[1] * 255 + 0.5f) << 8 |
++                                      (uint32_t)(acc[0] * 255 + 0.5f) << 16 | (uint32_t)(acc[3] * 255 + 0.5f) << 24;
++        }
++    Scaled *e = &s_scaled[s_scaled_n++];
++    e->sp = sp; e->w = bw; e->h = bh; e->crisp = s_crisp_menu_art; e->px = out;
++    s_scaled_bytes += bytes;
++    return e;
++}
++
++/* The art's opacity while a profile fades in (1 otherwise): src/touch_pad.c, draw_all */
++static float d_fade = 1.0f;
++
++static inline uint32_t div255(uint32_t v) { return ((v + 128) * 257) >> 16; }
++
++static void draw(const char *name, float cx, float cy, float bw, float bh, float a)
++{
++    a *= d_fade;
++    const Sprite *sp = sprite(name);
++    if (!sp || !sp->px || bw < 1 || bh < 1 || a <= 0.0f)
++        return;
++    int iw = (int)lrintf(bw), ih = (int)lrintf(bh);
++    if (iw < 1 || ih < 1 || iw > 4096 || ih > 4096)
++        return;
++    const Scaled *sc = scaled_get(sp, iw, ih);
++    if (!sc)
++        return;
++    int x0 = (int)lrintf(cx - iw / 2.0f), y0 = (int)lrintf(cy - ih / 2.0f);
++    uint32_t aq = (uint32_t)(fminf(a, 1.0f) * 256.0f + 0.5f);   /* 0..256 */
++    int ys = y0 < 0 ? -y0 : 0, ye = y0 + ih > s_h ? s_h - y0 : ih;
++    int xs = x0 < 0 ? -x0 : 0, xe = x0 + iw > s_w ? s_w - x0 : iw;
++    for (int y = ys; y < ye; y++) {
++        const uint32_t *src = sc->px + (size_t)y * iw;
++        uint32_t *dst = s_px + (size_t)(y0 + y) * s_w + x0;
++        for (int x = xs; x < xe; x++) {
++            uint32_t s = src[x], sa = s >> 24;
++            if (!sa)
+                 continue;
+-            uint32_t *p = &s_px[(size_t)y * s_w + x], c = *p;
+-            float k = 1 - acc[3] * a;
+-            float ob = (c & 0xFF) / 255.0f * k + acc[2] * a, og = (c >> 8 & 0xFF) / 255.0f * k + acc[1] * a,
+-                  orr = (c >> 16 & 0xFF) / 255.0f * k + acc[0] * a, oa = (c >> 24) / 255.0f * k + acc[3] * a;
+-            *p = (uint32_t)(ob * 255 + 0.5f) | (uint32_t)(og * 255 + 0.5f) << 8 | (uint32_t)(orr * 255 + 0.5f) << 16 |
+-                 (uint32_t)(oa * 255 + 0.5f) << 24;
++            uint32_t d = dst[x];
++            uint32_t inv = 255 - ((sa * aq + 128) >> 8);
++            uint32_t b = div255((d & 255) * inv) + (((s & 255) * aq + 128) >> 8);
++            uint32_t g = div255((d >> 8 & 255) * inv) + (((s >> 8 & 255) * aq + 128) >> 8);
++            uint32_t r = div255((d >> 16 & 255) * inv) + (((s >> 16 & 255) * aq + 128) >> 8);
++            uint32_t o = div255((d >> 24) * inv) + ((sa * aq + 128) >> 8);
++            dst[x] = (b > 255 ? 255 : b) | (g > 255 ? 255 : g) << 8 | (r > 255 ? 255 : r) << 16 |
++                     (o > 255 ? 255 : o) << 24;
+         }
++    }
+ }
+ 
+ #define IDLE 0.55f
+@@ -1384,7 +1461,7 @@
+     const Ctrl *list = d_ctrl[menu];
+     for (int i = 0; i < NCTRL; i++) {
+         const Ctrl *c = &list[i];
+-        if (c->r <= 0 || i == GEAR || !d_visible[menu][i])
++        if (c->r <= 0 || i == GEAR || !d_visible[menu][i] || CUT_HIDES(menu, i))
+             continue;
+         float alpha = d_opacity[menu][i];
+         float cx = centre_x_at(c, d_aspect, menu, i, d_layout_custom[menu][i]) * u, cy = c->y * u, r = c->r * u;
+@@ -1429,9 +1506,12 @@
+     if (!s_bg[menu])
+         return;
+     uint32_t *presenter_px = s_px;
++    float fade = d_fade;
++    d_fade = 1.0f;   /* (the cached art is always opaque: a fade is drawn without it) */
+     s_px = s_bg[menu];
+     draw_idle_layout(menu);
+     s_px = presenter_px;
++    d_fade = fade;
+     s_bg_valid[menu] = true;
+     s_bg_revision[menu] = d_layout_revision[menu];
+ }
+@@ -1446,23 +1526,58 @@
+     return false;
+ }
+ 
+-static void restore_dynamic_box(int menu, int id)
++typedef struct { int x0, y0, x1, y1; } Box;
++
++/* Where a control's changing art can reach (clipped to the picture) */
++static Box ctrl_box(int menu, int id)
+ {
+-    if (!s_bg[menu] || id == GEAR) return;
+     const Ctrl *c = &d_ctrl[menu][id];
+     float u = (float)s_h;
+     float cx = centre_x_at(c, d_aspect, menu, id, d_layout_custom[menu][id]) * u;
+     float cy = c->y * u, r = c->r * u;
+-    float size = c->kind == STICK ? 2.1f * r : c->kind == DPAD ? 2.5f * r : 2.9f * r;
+-    int x0 = (int)floorf(cx - size / 2) - 2, x1 = (int)ceilf(cx + size / 2) + 2;
+-    int y0 = (int)floorf(cy - size / 2) - 2, y1 = (int)ceilf(cy + size / 2) + 2;
+-    x0 = x0 < 0 ? 0 : x0; y0 = y0 < 0 ? 0 : y0;
+-    x1 = x1 > s_w ? s_w : x1; y1 = y1 > s_h ? s_h : y1;
+-    for (int y = y0; y < y1; y++)
+-        memcpy(s_px + (size_t)y * s_w + x0, s_bg[menu] + (size_t)y * s_w + x0,
+-               sizeof(uint32_t) * (size_t)(x1 - x0));
++    float size = id == GEAR ? 2.0f * r : c->kind == STICK ? 2.1f * r : c->kind == DPAD ? 2.5f * r : 2.9f * r;
++    Box b = { (int)floorf(cx - size / 2) - 2, (int)floorf(cy - size / 2) - 2,
++              (int)ceilf(cx + size / 2) + 2, (int)ceilf(cy + size / 2) + 2 };
++    b.x0 = b.x0 < 0 ? 0 : b.x0; b.y0 = b.y0 < 0 ? 0 : b.y0;
++    b.x1 = b.x1 > s_w ? s_w : b.x1; b.y1 = b.y1 > s_h ? s_h : b.y1;
++    return b;
++}
++
++static bool box_hit(Box a, Box b)
++{
++    return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
++}
++
++/* What this draw changed in the picture, for the presenter: it copies and uploads only these (src/touch_pad.c's
++ * nv2a_overlay_changed); a draw of the whole picture says so with s_frame_full. */
++#define MAXBOX 24
++static bool s_frame_full;
++static Box s_frame_box[MAXBOX];
++static int s_frame_nbox;
++
++static void frame_add(Box b)
++{
++    if (b.x0 >= b.x1 || b.y0 >= b.y1)
++        return;
++    if (s_frame_nbox == MAXBOX) {
++        s_frame_full = true;
++        return;
++    }
++    s_frame_box[s_frame_nbox++] = b;
++}
++
++static void restore_box(int menu, Box b)
++{
++    if (!s_bg[menu] || b.x0 >= b.x1)
++        return;
++    for (int y = b.y0; y < b.y1; y++)
++        memcpy(s_px + (size_t)y * s_w + b.x0, s_bg[menu] + (size_t)y * s_w + b.x0,
++               sizeof(uint32_t) * (size_t)(b.x1 - b.x0));
++    frame_add(b);
+ }
+ 
++static bool s_need[NCTRL];   /* the controls drawn again in an incremental draw (draw_all sets them) */
++
+ static void draw_dynamic(int menu)
+ {
+     s_crisp_menu_art = menu != 0;
+@@ -1470,9 +1585,9 @@
+     const Ctrl *list = d_ctrl[menu];
+     for (int i = 0; i < NCTRL; i++) {
+         const Ctrl *c = &list[i];
+-        if (s_incremental && !dynamic_changed(i))
++        if (s_incremental && !s_need[i])
+             continue;
+-        if (c->r <= 0 || i == GEAR || !d_visible[menu][i])
++        if (c->r <= 0 || i == GEAR || !d_visible[menu][i] || CUT_HIDES(menu, i))
+             continue;
+         float alpha = d_opacity[menu][i];
+         float cx = centre_x_at(c, d_aspect, menu, i, d_layout_custom[menu][i]) * u, cy = c->y * u, r = c->r * u;
+@@ -1744,53 +1859,230 @@
+     }
+ }
+ 
++static bool s_render_fade;
++
+ static void draw_all(void)
+ {
+     size_t count = (size_t)s_w * s_h;
++    s_frame_full = false;
++    s_frame_nbox = 0;
+     if (d_edit_mode) {
+         s_render_valid = false;
++        s_render_fade = false;
++        s_frame_full = true;
++        d_fade = 1.0f;
+         draw_editor();
+         return;
+     }
+-    ensure_background(d_layout_menu);
+-    bool incremental = s_render_valid && s_render_px == s_px && s_render_w == s_w && s_render_h == s_h &&
+-        s_render_menu == d_layout_menu && s_render_bg_revision == d_layout_revision[d_layout_menu] &&
+-        !d_layout_transition;
+-    s_incremental = incremental;
+-    if (incremental) {
+-        for (int i = 0; i < NCTRL; i++)
+-            if (dynamic_changed(i))
+-                restore_dynamic_box(d_layout_menu, i);
+-    } else if (d_layout_transition && d_layout_from != d_layout_menu) {
+-        ensure_background(d_layout_from);
+-        if (s_bg_valid[d_layout_from] && s_bg_valid[d_layout_menu]) {
+-            const uint8_t *from = (const uint8_t *)s_bg[d_layout_from];
+-            const uint8_t *to = (const uint8_t *)s_bg[d_layout_menu];
+-            uint8_t *out = (uint8_t *)s_px;
+-            float p = d_layout_progress;
+-            for (size_t i = 0; i < count * 4; i++)
+-                out[i] = (uint8_t)(from[i] * (1.0f - p) + to[i] * p + 0.5f);
++    const int menu = d_layout_menu;
++    const bool fading = d_layout_transition && d_layout_progress < 1.0f;
++    if (fading) {
++        /* The light animation of a change of controls: the new profile's art fades in. It is drawn straight (no
++         * cached idle picture, which is opaque), the whole picture, for the few frames it lasts. */
++        d_fade = d_layout_progress;
++        s_incremental = false;
++        draw_idle_layout(menu);
++        draw_dynamic(menu);
++        d_fade = 1.0f;
++        draw_gear_icon();
++        s_frame_full = true;
++        s_render_fade = true;
++    } else {
++        d_fade = 1.0f;
++        ensure_background(menu);
++        bool incremental = s_render_valid && !s_render_fade && s_render_px == s_px && s_render_w == s_w &&
++            s_render_h == s_h && s_render_menu == menu && s_render_bg_revision == d_layout_revision[menu] &&
++            s_bg_valid[menu];
++        s_incremental = incremental;
++        if (incremental) {
++            for (int i = 0; i < NCTRL; i++)
++                s_need[i] = i != GEAR && dynamic_changed(i);
++            /* a control that overlaps a restored box and is lit (or a stick's knob) has to be drawn again with it */
++            for (bool grew = true; grew;) {
++                grew = false;
++                for (int i = 0; i < NCTRL; i++) {
++                    const Ctrl *c = &d_ctrl[menu][i];
++                    if (s_need[i] || i == GEAR || c->r <= 0 || !d_visible[menu][i] || CUT_HIDES(menu, i) || !(d_down[i] || c->kind == STICK))
++                        continue;
++                    Box bi = ctrl_box(menu, i);
++                    for (int j = 0; j < NCTRL; j++)
++                        if (s_need[j] && box_hit(bi, ctrl_box(menu, j))) {
++                            s_need[i] = true;
++                            grew = true;
++                            break;
++                        }
++                }
++            }
++            bool gear_touched = false;
++            Box gb = ctrl_box(menu, GEAR);
++            for (int i = 0; i < NCTRL; i++)
++                if (s_need[i]) {
++                    Box b = ctrl_box(menu, i);
++                    restore_box(menu, b);
++                    if (box_hit(b, gb))
++                        gear_touched = true;
++                }
++            draw_dynamic(menu);
++            if (gear_touched && d_visible[menu][GEAR]) {
++                restore_box(menu, gb);   /* (the idle picture has no gear: it goes over the restored part again) */
++                draw_gear_icon();
++            }
+         } else {
+-            draw_idle_layout(d_layout_menu);
++            s_frame_full = true;
++            if (s_bg_valid[menu])
++                memcpy(s_px, s_bg[menu], sizeof(uint32_t) * count);
++            else
++                draw_idle_layout(menu);
++            draw_dynamic(menu);
++            draw_gear_icon();
+         }
+-    } else if (s_bg_valid[d_layout_menu]) {
+-        memcpy(s_px, s_bg[d_layout_menu], sizeof(uint32_t) * count);
+-    } else {
+-        draw_idle_layout(d_layout_menu);
++        s_render_fade = false;
+     }
+-    draw_dynamic(d_layout_menu);
+-    if (!incremental)
+-        draw_gear_icon();
+     s_incremental = false;
+     s_render_valid = true;
+     s_render_px = s_px;
+-    s_render_w = s_w; s_render_h = s_h; s_render_menu = d_layout_menu;
+-    s_render_bg_revision = d_layout_revision[d_layout_menu];
++    s_render_w = s_w; s_render_h = s_h; s_render_menu = menu;
++    s_render_bg_revision = d_layout_revision[menu];
+     memcpy(s_render_down, d_down, sizeof s_render_down);
+     memcpy(s_render_stick, d_stick, sizeof s_render_stick);
+     s_render_dpad = d_dpad;
+ }
+ 
++/* ---- the picture's hand-over to the presenter ----
++ *
++ * The presenter keeps two buffers (FRAMES_IN_FLIGHT) and hands us the one of the frame, so "the picture as drawn last
++ * time" was never in the buffer we were given: the incremental redraw never applied, and each change drew and
++ * uploaded the whole window-sized picture (10 MB at 2400x1080) -- the drop in speed when playing with the
++ * controls. The picture is now made in one buffer of our own (s_comp), and each presenter buffer is brought up to date
++ * from it by copying only the boxes it has missed (they accumulate per buffer); the presenter uploads only the boxes
++ * this draw changed (nv2a_overlay_changed). */
++static uint32_t *s_comp;
++static int s_comp_w, s_comp_h;
++typedef struct {
++    uint32_t *px;
++    bool full;
++    int n;
++    Box b[MAXBOX];
++} Slot;
++static Slot s_slot[4];
++static int s_report_n = -1;
++static Box s_report[MAXBOX];
++
++static void slots_all_full(void)
++{
++    for (int i = 0; i < 4; i++) {
++        s_slot[i].full = true;
++        s_slot[i].n = 0;
++    }
++}
++
++static Slot *slot_for(uint32_t *px)
++{
++    for (int i = 0; i < 4; i++)
++        if (s_slot[i].px == px)
++            return &s_slot[i];
++    for (int i = 0; i < 4; i++)
++        if (!s_slot[i].px) {
++            memset(&s_slot[i], 0, sizeof s_slot[i]);
++            s_slot[i].px = px;
++            s_slot[i].full = true;
++            return &s_slot[i];
++        }
++    memset(&s_slot[0], 0, sizeof s_slot[0]);
++    s_slot[0].px = px;
++    s_slot[0].full = true;
++    return &s_slot[0];
++}
++
++/* The buffer the picture is drawn in: ours, kept between calls; NULL when it can't be had (drawn in the presenter's) */
++static uint32_t *comp_buffer(int w, int h)
++{
++    if (!s_comp || s_comp_w != w || s_comp_h != h) {
++        free(s_comp);
++        s_comp = calloc((size_t)w * h, sizeof(uint32_t));
++        s_comp_w = w;
++        s_comp_h = h;
++        s_render_valid = false;
++        slots_all_full();
++    }
++    return s_comp;
++}
++
++static void comp_sync(uint32_t *px, bool whole)
++{
++    size_t count = (size_t)s_comp_w * s_comp_h;
++    Slot *cur = slot_for(px);
++    for (int k = 0; k < 4; k++) {
++        Slot *sl = &s_slot[k];
++        if (!sl->px)
++            continue;
++        if (s_frame_full) {
++            sl->full = true;
++            sl->n = 0;
++        } else if (!sl->full) {
++            for (int i = 0; i < s_frame_nbox; i++) {
++                if (sl->n == MAXBOX) {
++                    sl->full = true;
++                    sl->n = 0;
++                    break;
++                }
++                sl->b[sl->n++] = s_frame_box[i];
++            }
++        }
++    }
++    if (whole || cur->full) {
++        memcpy(px, s_comp, sizeof(uint32_t) * count);
++        cur->full = false;
++        cur->n = 0;
++        s_report_n = -1;
++        return;
++    }
++    for (int i = 0; i < cur->n; i++) {
++        Box b = cur->b[i];
++        for (int y = b.y0; y < b.y1; y++)
++            memcpy(px + (size_t)y * s_comp_w + b.x0, s_comp + (size_t)y * s_comp_w + b.x0,
++                   sizeof(uint32_t) * (size_t)(b.x1 - b.x0));
++    }
++    cur->n = 0;
++    s_report_n = s_frame_nbox;
++    memcpy(s_report, s_frame_box, sizeof(Box) * (size_t)s_frame_nbox);
++}
++
++/* The presenter's question right after nv2a_overlay_picture: where the picture differs from the one it last sent */
++int nv2a_overlay_changed(int (*box)[4], int max)
++{
++    if (s_report_n < 0 || s_report_n > max)
++        return -1;
++    for (int i = 0; i < s_report_n; i++) {
++        box[i][0] = s_report[i].x0;
++        box[i][1] = s_report[i].y0;
++        box[i][2] = s_report[i].x1;
++        box[i][3] = s_report[i].y1;
++    }
++    return s_report_n;
++}
++
++/* The controls change between MENU and GAMEPLAY only after the wish has held for a moment: the game's own signals
++ * (a menu running, a movie, a 2D frame) can flicker for a few frames, and each change clears the held touches. */
++#define MENU_ENTER_MS 60
++#define MENU_LEAVE_MS 250
++typedef struct { int stable, cand; uint64_t since; } Debounce;
++static int debounce(Debounce *d, int raw, uint64_t tick, bool forced, uint64_t enter_ms, uint64_t leave_ms)
++{
++    if (d->stable < 0 || forced) {
++        d->stable = d->cand = raw;
++        d->since = tick;
++        return raw;
++    }
++    if (raw != d->cand) {
++        d->cand = raw;
++        d->since = tick;
++    } else if (d->cand != d->stable && tick - d->since >= (d->cand ? enter_ms : leave_ms)) {
++        d->stable = d->cand;
++    }
++    return d->stable;
++}
++
+ /* Keep the cached gear available in touchscreen mode even when a physical controller hides the virtual pad. */
+ bool nv2a_layer_wanted(void)
+ {
+@@ -1804,6 +2096,7 @@
+ {
+     if (!win_w || !win_h)
+         return false;
++    const unsigned entry_serial = *serial;   /* (0: the presenter holds no picture, and takes this one whole) */
+     bool controller = xbox_InputControllerPresent() != 0;
+     /* Use native swapchain resolution for sharp controls; retain half-size fallback for >2560x1440. */
+     int w = (int)win_w, h = (int)win_h;
+@@ -1816,7 +2109,14 @@
+     extern int ngb_touch_menu_auto(void);   /* src/pc_menu.c */
+     pthread_once(&s_layout_once, layout_init);
+     int force = forced_layout();
+-    int wanted_menu = force >= 0 ? force : ngb_touch_menu_auto();
++    uint64_t tick = touch_now_ms();
++    static Debounce deb_menu = { -1, -1, 0 }, deb_cut = { -1, -1, 0 };
++    extern int ngb_touch_cutscene_auto(void);   /* src/pc_menu.c */
++    int raw_menu = force >= 0 ? force : ngb_touch_menu_auto();
++    int wanted_menu = debounce(&deb_menu, raw_menu, tick, force >= 0, MENU_ENTER_MS, MENU_LEAVE_MS);
++    /* a cutscene or movie (never while a menu is up): only Start stays, to skip */
++    int wanted_cut = debounce(&deb_cut, force < 0 && !raw_menu && !wanted_menu && ngb_touch_cutscene_auto(), tick,
++                              force >= 0, 120, 250);
+     static int logged_mode = -1;
+     static int touch_log = -1;
+     if (touch_log < 0)
+@@ -1826,7 +2126,6 @@
+                 wanted_menu ? "MENU" : "GAMEPLAY", wanted_menu ? 0 : NCTRL, wanted_menu ? 18 : 0);
+         logged_mode = wanted_menu;
+     }
+-    uint64_t tick = touch_now_ms();
+     pthread_mutex_lock(&s_lock);
+     if (s_overlay_controller != (controller ? 1 : 0)) {
+         s_overlay_controller = controller ? 1 : 0;
+@@ -1849,12 +2148,20 @@
+     } else if (!s_edit_mode && wanted_menu != (int)s_layout_menu) {
+         s_layout_from = s_layout_menu;
+         s_layout_menu = wanted_menu != 0;
+-        /* Switch profiles atomically: never blend classic menu art with VER40 gameplay art. */
+-        s_layout_transition = false;
++        /* Switch profiles atomically -- never blend classic menu art with VER40 gameplay art -- and show the new
++         * one with a short fade-in (NGB_TOUCH_ANIMATIONS=0 turns it off). */
++        s_layout_transition = animations_enabled();
+         s_layout_transition_ms = tick;
+         clear_touch_locked();
+         s_serial++;
+     }
++    if (!s_edit_mode && (wanted_cut != 0) != s_cut) {
++        s_cut = wanted_cut != 0;
++        s_layout_revision[0]++;   /* (the idle picture of the gameplay layout is made again, with or without the rest) */
++        if (s_cut)
++            clear_touch_locked();
++        s_serial++;
++    }
+     if (!s_edit_mode && !s_edit_gesture_fired && edit_gesture_count() == 2 && s_edit_gesture_since &&
+         tick - s_edit_gesture_since >= 1000 && edit_gesture_zone(s_edit_gesture[0].x, s_edit_gesture[0].y, s_aspect) &&
+         edit_gesture_zone(s_edit_gesture[1].x, s_edit_gesture[1].y, s_aspect)) {
+@@ -1882,7 +2189,7 @@
+         s_serial++;
+     }
+     if (s_layout_transition) {
+-        if (tick - s_layout_transition_ms >= 230) {
++        if (tick - s_layout_transition_ms >= FADE_MS) {
+             s_layout_transition = false;
+             s_layout_from = s_layout_menu;
+             s_serial++;
+@@ -1898,6 +2205,7 @@
+         d_dpad = s_dpad;
+         d_aspect = s_aspect;
+         d_layout_menu = s_layout_menu;
++        d_cut = s_cut && !s_edit_mode;
+         d_layout_from = s_layout_from;
+         d_layout_transition = s_layout_transition;
+         d_layout_progress = transition_progress(tick);
+@@ -1934,9 +2242,19 @@
+         }
+         if (controller && !d_edit_mode) {
+             memset(s_px, 0, sizeof(uint32_t) * (size_t)s_w * s_h);
++            d_fade = 1.0f;
+             draw_gear_icon();
+-        } else {
++            s_render_valid = false;   /* (the presenter's buffer was drawn in: ours no longer matches it) */
++            slots_all_full();
++            s_report_n = -1;
++        } else if (comp_buffer(w, h)) {
++            s_px = s_comp;
+             draw_all();
++            comp_sync(px, entry_serial == 0);
++        } else {
++            draw_all();   /* (no memory for ours: the presenter's, whole each time) */
++            slots_all_full();
++            s_report_n = -1;
+         }
+         *serial = now;
+     }
