@@ -893,6 +893,33 @@ private:
     std::vector<VkDescriptorPool> set_pools_[2];
     size_t set_pool_at_[2] = {};
     bool PushSet(uint32_t n, const VkWriteDescriptorSet* w);
+    // Same-pass, same-pipeline state elision, inspired by hakuX's REC_CHANGED.
+    // A pipeline change invalidates dynamic state conservatively (including driver quirks).
+    struct RecordedDraw {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        bool descriptors = false, viewport = false, scissor = false, blend = false, stencil = false;
+        VkDescriptorBufferInfo constants[2]{};
+        VkDescriptorImageInfo images[4]{}, samplers[4]{};
+        VkViewport vp{};
+        VkRect2D sc{};
+        float bc[4]{};
+        uint32_t sr = 0;
+    } recorded_;
+    const bool state_cache_ = [] {
+        const char* e = std::getenv("NGB_D3D_STATE_CACHE");
+        return !e || *e != '0';
+    }();
+    uint64_t state_emitted_[6]{}, state_elided_[6]{};
+    bool EmitState(unsigned kind, bool changed) {
+        bool emit = !state_cache_ || changed;
+        if (stats_) ++(emit ? state_emitted_[kind] : state_elided_[kind]);
+        return emit;
+    }
+    void InvalidateDrawState() { recorded_ = {}; }
+    void BindDrawPipeline(VkPipeline pipe);
+    bool BindDrawDescriptors(const VkDescriptorBufferInfo& vc, const VkDescriptorBufferInfo& dc,
+                             const VkDescriptorImageInfo* img, const VkDescriptorImageInfo* smp,
+                             const VkWriteDescriptorSet* writes);
     void ResetSets(int slot);
     bool submitted_[2] = {};
     int slot_ = 0;
@@ -1427,6 +1454,35 @@ bool VulkanBackend::PushSet(uint32_t n, const VkWriteDescriptorSet* w) {
     return true;
 }
 
+void VulkanBackend::BindDrawPipeline(VkPipeline pipe) {
+    if (!EmitState(0, recorded_.pipe != pipe)) return;
+    InvalidateDrawState();
+    d_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    recorded_.pipe = pipe;
+}
+
+bool VulkanBackend::BindDrawDescriptors(const VkDescriptorBufferInfo& vc, const VkDescriptorBufferInfo& dc,
+                                        const VkDescriptorImageInfo* img, const VkDescriptorImageInfo* smp,
+                                        const VkWriteDescriptorSet* writes) {
+    const auto eqbuf = [](const VkDescriptorBufferInfo& a, const VkDescriptorBufferInfo& b) {
+        return a.buffer == b.buffer && a.offset == b.offset && a.range == b.range;
+    };
+    bool same = recorded_.descriptors && eqbuf(recorded_.constants[0], vc) && eqbuf(recorded_.constants[1], dc);
+    for (int i = 0; same && i < 4; ++i) {
+        same = recorded_.images[i].imageView == img[i].imageView &&
+               recorded_.images[i].imageLayout == img[i].imageLayout &&
+               recorded_.samplers[i].sampler == smp[i].sampler;
+    }
+    if (!EmitState(1, !same)) return true;
+    if (!PushSet(10, writes)) { recorded_.descriptors = false; return false; }
+    recorded_.constants[0] = vc;
+    recorded_.constants[1] = dc;
+    std::copy_n(img, 4, recorded_.images);
+    std::copy_n(smp, 4, recorded_.samplers);
+    recorded_.descriptors = true;
+    return true;
+}
+
 // The slot's sets let go: its commands are done with them
 void VulkanBackend::ResetSets(int slot) {
     for (VkDescriptorPool p : set_pools_[slot]) d_.vkResetDescriptorPool(dev_, p, 0);
@@ -1437,6 +1493,7 @@ void VulkanBackend::Begin() {
     if (recording_) return;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    InvalidateDrawState();
     d_.vkBeginCommandBuffer(cmd_, &bi);
     recording_ = true;
     if (vis_pool_[slot_]) d_.vkCmdResetQueryPool(cmd_, vis_pool_[slot_], 0, kVisQueries);
@@ -1509,6 +1566,7 @@ void VulkanBackend::SplitCommands() {
     cmd_ = next;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    InvalidateDrawState();
     d_.vkBeginCommandBuffer(cmd_, &bi);
 }
 
@@ -2000,6 +2058,7 @@ void VulkanBackend::FillMs(Target& t) {
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     st_.passes++;
     VkViewport vpt{0, 0, float(t.ms.w), float(t.ms.h), 0, 1};
@@ -2185,6 +2244,7 @@ void VulkanBackend::GammaCopy(Image& src, Image& dst, float bars, float bars_y) 
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     st_.passes++;
     VkViewport vpt{0, 0, float(dst.w), float(dst.h), 0, 1};
@@ -2283,6 +2343,7 @@ void VulkanBackend::EdgeSample(Image& src, float bars, float bars_y) {
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     st_.passes++;
     VkViewport vpt{0, 0, 16, 4, 0, 1};
@@ -2395,6 +2456,7 @@ void VulkanBackend::BeginRendering(Target* rt, Target* ds) {
     ri.pColorAttachments = rt ? &ca : nullptr;
     ri.pDepthAttachment = ds ? &da : nullptr;
     ri.pStencilAttachment = ds ? &da : nullptr;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     st_.passes++;
     rendering_ = true;
@@ -4467,7 +4529,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     // record: the uploads above may have submitted, so everything is set after them
     BeginRendering(rt, ds);
-    d_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    BindDrawPipeline(pipe);
     VkDescriptorBufferInfo bvc{ring_, vc, sizeof(s.vsc)}, bdc{ring_, dc, sizeof(c)};
     VkDescriptorImageInfo img[4], smp[4];
     for (int i = 0; i < 4; i++) {
@@ -4495,13 +4557,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             w[i].pImageInfo = &smp[i - 6];
         }
     }
-    if (!PushSet(10, w)) return;
+    if (!BindDrawDescriptors(bvc, bdc, img, smp, w)) return;
 
     // the viewport covers the target (the title's viewport is in the shader), upside down for
     // Direct3D's clip space; the scissor clips to the title's viewport and scissor
     const Image& any = rt ? rt->img : ds->img;
     VkViewport vpt{0, float(any.h), float(any.w), -float(any.h), 0, 1};
-    d_.vkCmdSetViewport(cmd_, 0, 1, &vpt);
+    const auto& old_vp = recorded_.vp;
+    if (EmitState(2, !recorded_.viewport || old_vp.x != vpt.x || old_vp.y != vpt.y ||
+                  old_vp.width != vpt.width || old_vp.height != vpt.height ||
+                  old_vp.minDepth != vpt.minDepth || old_vp.maxDepth != vpt.maxDepth)) {
+        d_.vkCmdSetViewport(cmd_, 0, 1, &vpt);
+        recorded_.vp = vpt;
+        recorded_.viewport = true;
+    }
     float sx = float(any.w) / gw, sy = float(any.h) / gh;
     int x0 = int(s.viewport.x * sx), y0 = int(s.viewport.y * sy);
     int x1 = int((s.viewport.x + s.viewport.w) * sx), y1 = int((s.viewport.y + s.viewport.h) * sy);
@@ -4546,11 +4615,27 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 std::fprintf(stderr, "\n");
             }
     }
-    d_.vkCmdSetScissor(cmd_, 0, 1, &sc);
+    const auto& old_sc = recorded_.sc;
+    if (EmitState(3, !recorded_.scissor || old_sc.offset.x != sc.offset.x ||
+                  old_sc.offset.y != sc.offset.y || old_sc.extent.width != sc.extent.width ||
+                  old_sc.extent.height != sc.extent.height)) {
+        d_.vkCmdSetScissor(cmd_, 0, 1, &sc);
+        recorded_.sc = sc;
+        recorded_.scissor = true;
+    }
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
-    d_.vkCmdSetBlendConstants(cmd_, bf);
-    d_.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, SimpleState(s, kMStencilRef) & 0xFF);
+    if (EmitState(4, !recorded_.blend || std::memcmp(recorded_.bc, bf, sizeof bf) != 0)) {
+        d_.vkCmdSetBlendConstants(cmd_, bf);
+        std::memcpy(recorded_.bc, bf, sizeof bf);
+        recorded_.blend = true;
+    }
+    const uint32_t sr = SimpleState(s, kMStencilRef) & 0xFF;
+    if (EmitState(5, !recorded_.stencil || recorded_.sr != sr)) {
+        d_.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, sr);
+        recorded_.sr = sr;
+        recorded_.stencil = true;
+    }
     if (k.has_ds & kDsDynamicBias)
         d_.vkCmdSetDepthBias(cmd_, float(k.zbias + pull_steps), 0.0f, k.zslope + pull_slope);
     if (Lines(k))   // D3DRS_LINEWIDTH, in the game's pixels: at the target's scale (the streaks' NGB_SPARK_WIDTH)
@@ -5319,6 +5404,12 @@ void VulkanBackend::Present(const Surface& front) {
         syncs_ = stat_frames_ = 0;
         std::fprintf(stderr, "[D3D] constants reused %u, copied %u\n", reuse_hits_, reuse_misses_);
         reuse_hits_ = reuse_misses_ = 0;
+        static const char* names[] = {"pipeline", "descriptors", "viewport", "scissor", "blend", "stencil"};
+        for (unsigned i = 0; i < 6; ++i) {
+            std::fprintf(stderr, "[D3D] state %s: %llu emitted, %llu elided\n", names[i],
+                         (unsigned long long)state_emitted_[i], (unsigned long long)state_elided_[i]);
+            state_emitted_[i] = state_elided_[i] = 0;
+        }
     }
     st_ = {};
     rt_draws_.clear();

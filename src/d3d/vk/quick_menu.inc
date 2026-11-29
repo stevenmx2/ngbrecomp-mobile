@@ -59,6 +59,7 @@ void VulkanBackend::QuickMenuBackground(Image& dst) {
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {out.w, out.h}}; ri.layerCount = 1;
         ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca;
+        InvalidateDrawState();
         d_.vkCmdBeginRendering(cmd_, &ri);
         VkViewport vp{0, 0, float(out.w), float(out.h), 0, 1};
         VkRect2D sc{{0, 0}, {out.w, out.h}};
@@ -136,6 +137,7 @@ void VulkanBackend::QuickMenu(Image& dst) {
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {dst.w, dst.h}}; ri.layerCount = 1;
     ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     /* The Xbox front buffer has non-square display pixels. Match the final
      * display aspect, so bottles, weapons and arrows retain their proportions. */
@@ -223,6 +225,7 @@ bool VulkanBackend::LayerDraw(Image& dst, Image& layer, std::vector<uint32_t>& p
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {dst.w, dst.h}}; ri.layerCount = 1;
     ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca;
+    InvalidateDrawState();
     d_.vkCmdBeginRendering(cmd_, &ri);
     VkViewport vp{x, y, vw, vh, 0, 1};
     VkRect2D sc{{0, 0}, {dst.w, dst.h}};
