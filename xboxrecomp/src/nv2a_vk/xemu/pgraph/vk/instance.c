@@ -33,6 +33,9 @@ static bool enable_validation = false;
 static nv2a_vk_shared s_shared;
 static int s_shared_state;          /* 0 not yet, 1 up, -1 none */
 static bool s_push_descriptor_enabled;
+#ifdef __ANDROID__
+static bool s_guest_ahb_extension;
+#endif
 /* xboxrecomp: a driver short of Vulkan 1.3 (Qualcomm's for Adreno 6xx, 1.1 or 1.2) may have its dynamic
  * rendering and synchronization2 as extensions: what the Direct3D renderer needs, the same. */
 static bool s_dynamic_rendering_ext, s_sync2_ext;
@@ -420,6 +423,12 @@ static void add_optional_device_extension_names(
     s_push_descriptor_enabled = add_extension_if_available(
         available_extensions, enabled_extension_names,
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+#ifdef __ANDROID__
+    const char *ahb_opt = getenv("NGB_AHB_RAM");
+    s_guest_ahb_extension = ahb_opt && *ahb_opt == '1' &&
+        add_extension_if_available(available_extensions, enabled_extension_names,
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+#endif
     s_dynamic_rendering_ext = s_sync2_ext = false;
     if (r->vk_api_version < VK_API_VERSION_1_3) {   /* (the device's version, or less: NV2A_VK_NO13) */
         if (r->vk_api_version < VK_API_VERSION_1_2) {   /* (what dynamic rendering needs, core in 1.2) */
@@ -764,6 +773,59 @@ uint32_t pgraph_vk_get_memory_type(PGRAPHState *pg, uint32_t type_bits,
     return 0xFFFFFFFF; // Unable to find memoryType
 }
 
+#ifdef __ANDROID__
+/* Capability probe only: do not let any draw consume this memory until CPU
+ * cache maintenance and GPU read-lifetime barriers are implemented. */
+static void probe_guest_ahb(PGRAPHState *pg)
+{
+    extern void *xbox_android_guest_ahb(size_t *);
+    size_t size = 0;
+    struct AHardwareBuffer *ahb = xbox_android_guest_ahb(&size);
+    if (!ahb || !s_guest_ahb_extension) return;
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID query =
+        (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
+            r->device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    VkAndroidHardwareBufferPropertiesANDROID props = {
+        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!query || (result = query(r->device, ahb, &props)) != VK_SUCCESS) goto done;
+    VkExternalMemoryBufferCreateInfo ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+    };
+    VkBufferCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
+        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE
+    };
+    if ((result = vkCreateBuffer(r->device, &ci, NULL, &buf)) != VK_SUCCESS) goto done;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(r->device, buf, &req);
+    uint32_t bits = req.memoryTypeBits & props.memoryTypeBits;
+    if (!bits || props.allocationSize < req.size) { result = VK_ERROR_INVALID_EXTERNAL_HANDLE; goto done; }
+    VkMemoryDedicatedAllocateInfo ded = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = buf
+    };
+    VkImportAndroidHardwareBufferInfoANDROID import = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .pNext = &ded, .buffer = ahb
+    };
+    VkMemoryAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
+        .allocationSize = props.allocationSize, .memoryTypeIndex = (uint32_t)__builtin_ctz(bits)
+    };
+    if ((result = vkAllocateMemory(r->device, &alloc, NULL, &mem)) == VK_SUCCESS)
+        result = vkBindBufferMemory(r->device, buf, mem, 0);
+done:
+    if (buf) vkDestroyBuffer(r->device, buf, NULL);
+    if (mem) vkFreeMemory(r->device, mem, NULL);
+    fprintf(stderr, "[AHB] guest Vulkan import probe: %d (0 = success; staging still active)\n", result);
+}
+#endif
+
 static bool init_allocator(PGRAPHState *pg, Error **errp)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -802,6 +864,9 @@ void pgraph_vk_init_instance(PGRAPHState *pg, Error **errp)
         select_physical_device(pg, errp) &&
         create_logical_device(pg, errp) &&
         init_allocator(pg, errp)) {
+#ifdef __ANDROID__
+        probe_guest_ahb(pg);
+#endif
         __atomic_store_n(&s_shared_state, 1, __ATOMIC_RELEASE);
         return;
     }

@@ -2461,12 +2461,25 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
-        g_contig_mapping = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
-            0, (DWORD)XBOX_CONTIG_SIZE, NULL);
-        g_contig_memory = g_contig_mapping
-            ? layout_map(g_contig_mapping, XBOX_CONTIG_SIZE, contig_native)
-            : NULL;
+#ifdef __ANDROID__
+        extern HANDLE xbox_android_create_guest_mapping(size_t size);
+        g_contig_mapping = xbox_android_create_guest_mapping(XBOX_CONTIG_SIZE);
+        if (g_contig_mapping) {
+            g_contig_memory = layout_map(g_contig_mapping, XBOX_CONTIG_SIZE, contig_native);
+            if (!g_contig_memory) {
+                CloseHandle(g_contig_mapping);
+                g_contig_mapping = NULL;
+            }
+        }
+#endif
+        if (!g_contig_mapping)
+            g_contig_mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                0, (DWORD)XBOX_CONTIG_SIZE, NULL);
+        if (!g_contig_memory)
+            g_contig_memory = g_contig_mapping
+                ? layout_map(g_contig_mapping, XBOX_CONTIG_SIZE, contig_native)
+                : NULL;
         if (!g_contig_memory)
             g_contig_memory = layout_alloc(contig_native, XBOX_CONTIG_SIZE);
         if (g_contig_memory) {

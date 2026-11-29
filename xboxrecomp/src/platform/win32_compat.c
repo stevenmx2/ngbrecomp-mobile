@@ -33,6 +33,10 @@
 #include <sched.h>
 #include <fenv.h>
 #include <sys/mman.h>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <sys/socket.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <sys/stat.h>
@@ -2146,6 +2150,111 @@ static int anon_map_fd(const char *name)
     return memfd_create(name ? name : "xbox_map", 0);
 #endif
 }
+
+#ifdef __ANDROID__
+/* Experimental AHB-backed physical RAM. The normal memfd mapping remains the
+ * default. Use a public socket transfer to discover candidate backing fds,
+ * and verify aliasing against the locked CPU pointer before using one.
+ * Reference architecture: hakuX hw/xbox/hle/uma/uma.c. */
+static AHardwareBuffer *s_guest_ahb;
+static size_t s_guest_ahb_size;
+
+void *xbox_android_guest_ahb(size_t *size)
+{
+    *size = s_guest_ahb_size;
+    return s_guest_ahb;
+}
+
+static int ahb_backing_fd(AHardwareBuffer *ahb, volatile uint8_t *cpu, size_t size)
+{
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0)
+        return -1;
+    int selected = -1;
+    if (AHardwareBuffer_sendHandleToUnixSocket(ahb, sockets[0]) == 0) {
+        char payload[4096];
+        union { struct cmsghdr align; char bytes[CMSG_SPACE(32 * sizeof(int))]; } control;
+        struct iovec io = { .iov_base = payload, .iov_len = sizeof(payload) };
+        struct msghdr msg = { .msg_iov = &io, .msg_iovlen = 1,
+            .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
+        if (recvmsg(sockets[1], &msg, MSG_CMSG_CLOEXEC) >= 0) {
+            for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
+                if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS ||
+                    h->cmsg_len < CMSG_LEN(0)) continue;
+                size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                int *fds = (int *)CMSG_DATA(h);
+                for (size_t n = 0; n < count; ++n) {
+                    int fd = fds[n];
+                    if (selected < 0 && !(msg.msg_flags & MSG_CTRUNC) &&
+                        lseek(fd, 0, SEEK_END) >= (off_t)size) {
+                        volatile uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        if (map != MAP_FAILED) {
+                            size_t offsets[] = {0, size / 2, size - 1};
+                            int ok = 1;
+                            for (unsigned k = 0; k < 3; ++k) {
+                                size_t off = offsets[k];
+                                uint8_t old = cpu[off], a = old ^ 0x5a, b = old ^ 0xa5;
+                                cpu[off] = a;
+                                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                                if (map[off] != a) { cpu[off] = old; ok = 0; break; }
+                                map[off] = b;
+                                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                                if (cpu[off] != b) ok = 0;
+                                cpu[off] = old;
+                                if (!ok) break;
+                            }
+                            long page = sysconf(_SC_PAGESIZE);
+                            if (page <= 0 || mprotect((void *)map, (size_t)page, PROT_READ) != 0 ||
+                                mprotect((void *)map, (size_t)page, PROT_READ | PROT_WRITE) != 0) ok = 0;
+                            munmap((void *)map, size);
+                            if (ok) selected = fd;
+                        }
+                    }
+                    if (fd != selected) close(fd);
+                }
+            }
+        }
+    }
+    close(sockets[0]);
+    close(sockets[1]);
+    return selected;
+}
+
+HANDLE xbox_android_create_guest_mapping(size_t size)
+{
+    const char *opt = getenv("NGB_AHB_RAM");
+    if (!opt || *opt != '1' || s_guest_ahb || !size || size > UINT32_MAX) return NULL;
+    AHardwareBuffer_Desc desc = {
+        .width = (uint32_t)size, .height = 1, .layers = 1,
+        .format = AHARDWAREBUFFER_FORMAT_BLOB,
+        .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+    };
+    AHardwareBuffer *ahb = NULL;
+    void *cpu = NULL;
+    if (AHardwareBuffer_allocate(&desc, &ahb) != 0) goto fail;
+    if (AHardwareBuffer_lock(ahb, desc.usage, -1, NULL, &cpu) != 0) goto fail;
+    int fd = cpu ? ahb_backing_fd(ahb, (volatile uint8_t *)cpu, size) : -1;
+    if (fd >= 0) memset(cpu, 0, size);
+    if (AHardwareBuffer_unlock(ahb, NULL) != 0) {
+        if (fd >= 0) close(fd);
+        goto fail;
+    }
+    if (fd < 0) goto fail;
+    w32_object *o = obj_alloc(K_FILEMAP);
+    if (!o) { close(fd); goto fail; }
+    o->fd = fd;
+    o->map_size = size;
+    /* Kept until process exit: Vulkan may retain an imported reference. */
+    s_guest_ahb = ahb;
+    s_guest_ahb_size = size;
+    fprintf(stderr, "[AHB] guest physical RAM backed by AHardwareBuffer (%zu MiB)\n", size >> 20);
+    return (HANDLE)o;
+fail:
+    if (ahb) AHardwareBuffer_release(ahb);
+    fprintf(stderr, "[AHB] allocation/alias probe failed; using memfd\n");
+    return NULL;
+}
+#endif
 
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
