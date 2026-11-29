@@ -129,6 +129,10 @@ static void pin_busiest(void)
     if (!tried) {
         tried = 1;
         int cap[64] = {0}, best = 0, n = 0;
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof allowed, &allowed) != 0)
+            return;
         for (int c = 0; c < 64; c++) {
             char path[96];
             snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
@@ -142,23 +146,35 @@ static void pin_busiest(void)
                 best = cap[c];
             n = c + 1;
         }
+        /* Some Android kernels hide cpu_capacity; use max frequency only if no capacities were readable. */
+        if (!best) {
+            for (int c = 0; c < 64; c++) {
+                if (!CPU_ISSET(c, &allowed)) continue;
+                char path[96];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+                FILE *f = fopen(path, "r");
+                if (!f) continue;
+                if (fscanf(f, "%d", &cap[c]) != 1) cap[c] = 0;
+                fclose(f);
+                if (cap[c] > best) best = cap[c];
+                if (c >= n) n = c + 1;
+            }
+        }
         CPU_ZERO(&fast);
-        CPU_ZERO(&every);
+        every = allowed;
         for (int c = 0; c < n; c++)
-            CPU_SET(c, &every);
-        for (int c = 0; c < n; c++)
-            if (best > 0 && cap[c] * 2 >= best) {
+            if (CPU_ISSET(c, &allowed) && best > 0 && cap[c] * 4 >= best * 3) {
                 CPU_SET(c, &fast);
                 have++;
             }
         fprintf(stderr, "[ANDROID] busiest threads on %d fast core%s of %d\n", have, have == 1 ? "" : "s", n);
-        if (have == n)
+        if (have == CPU_COUNT(&every))
             have = 0;   /* (all alike: nothing to gain) */
     }
     if (!have)
         return;
     pid_t tids[8], all[256];
-    size_t k = busiest_threads(tids, 4), n = own_threads(all, 256);
+    size_t k = busiest_threads(tids, have < 4 ? (size_t)have : 4), n = own_threads(all, 256);
     for (size_t i = 0; i < n; i++) {
         int busy = 0;
         for (size_t j = 0; j < k; j++)
@@ -205,6 +221,11 @@ void ngb_android_frame(void)
                     off && *off == '0' ? "NGB_PERF_HINT=0" : !get ? "no such call" : !m ? "no manager"
                     : rate && rate(m) < 0 ? "not supported by this phone" : "a session refused",
                     android_get_device_api_level());
+        /* Start the fallback immediately, not five seconds into the first scene. */
+        if (!s_hint) {
+            const char *pin = getenv("NGB_PIN");
+            if (pin ? *pin != '0' : !(off && *off == '0')) pin_busiest();
+        }
         renamed = t;
     }
     if (s_hint && last)

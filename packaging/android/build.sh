@@ -133,6 +133,7 @@ fi
 
 # The game
 android_cmake "$repo" "$out/build" -DCMAKE_FIND_ROOT_PATH="$prefix" -DCMAKE_PREFIX_PATH="$prefix" \
+    -DNGB_GUEST_OPT_LEVEL="${NGB_GUEST_OPT_LEVEL:--O3}" \
     -DXBOXRECOMP_DIR="$(cd "${XBOXRECOMP_DIR:-$repo/xboxrecomp}" && pwd)" >"$out/configure.log"
 # the arcade's programs, libtrilogy.so and libtomoe.so, when their code has been generated (tools/pipeline_trilogy.sh)
 arcade=()

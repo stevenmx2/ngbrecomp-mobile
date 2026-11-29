@@ -55,6 +55,7 @@ endif()
 # before it), and profile-guided optimisation -- NGB_PGO=generate builds a binary that records where its
 # time goes (LLVM_PROFILE_FILE), NGB_PGO=<file.profdata> one built with that profile (docs/TECHNICAL.md).
 set(NGB_OPT_LEVEL "-O2" CACHE STRING "optimisation level for every target (-O2, -O3)")
+set(NGB_GUEST_OPT_LEVEL "${NGB_OPT_LEVEL}" CACHE STRING "Optimisation level for lifted guest code")
 set(NGB_PGO "" CACHE STRING "profile-guided optimisation: empty, generate, or a .profdata file")
 if(NGB_PGO STREQUAL "generate")
     add_compile_options(-fprofile-instr-generate)
@@ -199,7 +200,7 @@ else()
     # Lifted code is one big function per guest routine, so the flags that
     # make a function's codegen superlinear are capped.
     target_compile_options(ngb_gen PRIVATE
-        ${NGB_OPT_LEVEL} -fno-strict-aliasing -fwrapv
+        ${NGB_GUEST_OPT_LEVEL} -fno-strict-aliasing -fwrapv
         -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
         -Wno-parentheses-equality -Wno-tautological-compare
         -Wno-incompatible-pointer-types-discards-qualifiers
