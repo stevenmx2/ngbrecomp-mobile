@@ -194,9 +194,17 @@ with zipfile.ZipFile(sys.argv[1], 'a', zipfile.ZIP_DEFLATED) as z:
             z.write(path, os.path.relpath(path, sys.argv[2]))
 PY
 "$tools/zipalign" -f -p 16 "$apk/base.apk" "$apk/aligned.apk"
-key=$deps/debug.keystore
-[ -f "$key" ] || keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias ngb \
-    -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Ninja Gaiden Black debug" >/dev/null 2>&1
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --ks-key-alias ngb \
-    --out "$out/NinjaGaidenBlack-android-arm64.apk" "$apk/aligned.apk"
-ls -l "$out/NinjaGaidenBlack-android-arm64.apk"
+key=${NGB_KEYSTORE:-$deps/debug.keystore}
+if [ -n "${NGB_KEYSTORE:-}" ]; then
+    : "${NGB_KEYSTORE_PASSWORD:?Missing signing password}"
+    : "${NGB_KEY_ALIAS:?Missing signing alias}"
+    [ -f "$key" ] || exit 1
+else
+    [ -f "$key" ] || keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias ngb \
+        -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Ninja Gaiden Black debug" >/dev/null 2>&1
+    export NGB_KEYSTORE_PASSWORD=android NGB_KEY_ALIAS=ngb
+fi
+export NGB_KEY_PASSWORD=${NGB_KEY_PASSWORD:-$NGB_KEYSTORE_PASSWORD}
+"$tools/apksigner" sign --ks "$key" --ks-pass env:NGB_KEYSTORE_PASSWORD --ks-key-alias "$NGB_KEY_ALIAS" \
+    --key-pass env:NGB_KEY_PASSWORD --out "$out/NinjaGaidenBlack-android-arm64.apk" "$apk/aligned.apk"
+"$tools/apksigner" verify --verbose --print-certs "$out/NinjaGaidenBlack-android-arm64.apk"

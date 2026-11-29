@@ -1,0 +1,122 @@
+name: Android release APK
+on:
+  workflow_dispatch:
+    inputs:
+      guest_optimization:
+        description: Lifted ARM64 code optimization
+        type: choice
+        options: ['-O3', '-O2']
+        default: '-O3'
+permissions:
+  contents: write
+concurrency:
+  group: ngb-android-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check private build inputs
+        env:
+          NGB_XBE_URL: ${{ secrets.NGB_XBE_URL }}
+          NGB_XBE_SHA256: ${{ secrets.NGB_XBE_SHA256 }}
+          NGB_KEYSTORE_BASE64: ${{ secrets.NGB_KEYSTORE_BASE64 }}
+          NGB_KEYSTORE_PASSWORD: ${{ secrets.NGB_KEYSTORE_PASSWORD }}
+          NGB_KEY_ALIAS: ${{ secrets.NGB_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for var in NGB_XBE_URL NGB_XBE_SHA256 NGB_KEYSTORE_BASE64 NGB_KEYSTORE_PASSWORD NGB_KEY_ALIAS; do
+            if [[ -z "${!var}" ]]; then
+              echo "::error::Missing repository secret $var"
+              exit 1
+            fi
+          done
+          [[ "$NGB_XBE_URL" == https://* && "$NGB_XBE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake ninja-build python3-venv bison flex pkg-config libxml2-dev
+      - name: Restore Android dependency cache
+        uses: actions/cache@v4
+        with:
+          path: build/android-deps
+          key: ngb-android-v1-${{ runner.os }}-${{ runner.arch }}-ndk27.2.12479018-${{ hashFiles('packaging/android/build.sh') }}
+      - name: Fetch renderer dependencies
+        run: bash xboxrecomp/third_party/fetch.sh
+      - name: Generate guest code from privately supplied XBE
+        env:
+          NGB_XBE_URL: ${{ secrets.NGB_XBE_URL }}
+          NGB_XBE_SHA256: ${{ secrets.NGB_XBE_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p game_files
+          curl --silent --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 300 -o game_files/default.xbe "$NGB_XBE_URL"
+          printf '%s  %s\n' "$NGB_XBE_SHA256" game_files/default.xbe | sha256sum --check --status
+          bash tools/pipeline.sh
+          rm -f game_files/default.xbe
+      - name: Build signed ARM64 APK
+        env:
+          NGB_KEYSTORE_BASE64: ${{ secrets.NGB_KEYSTORE_BASE64 }}
+          NGB_KEYSTORE_PASSWORD: ${{ secrets.NGB_KEYSTORE_PASSWORD }}
+          NGB_KEY_ALIAS: ${{ secrets.NGB_KEY_ALIAS }}
+          NGB_KEY_PASSWORD: ${{ secrets.NGB_KEY_PASSWORD }}
+          NGB_GUEST_OPT_LEVEL: ${{ inputs.guest_optimization }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export NGB_KEYSTORE="$RUNNER_TEMP/ngb-release.keystore"
+          trap 'rm -f "$NGB_KEYSTORE"' EXIT
+          printf '%s' "$NGB_KEYSTORE_BASE64" | base64 --decode > "$NGB_KEYSTORE"
+          unset NGB_KEYSTORE_BASE64
+          export NGB_KEY_PASSWORD="${NGB_KEY_PASSWORD:-$NGB_KEYSTORE_PASSWORD}"
+          code=$((2000 + GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          version="1.0.6-mobile.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$code\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"$version\"/" packaging/android/AndroidManifest.xml
+          bash packaging/android/build.sh
+          cp build/android-release/NinjaGaidenBlack-android-arm64.apk .
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose NinjaGaidenBlack-android-arm64.apk
+      - name: Publish APK and update feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          code=$((2000 + GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          version="1.0.6-mobile.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          apk=NinjaGaidenBlack-android-arm64.apk
+          git log -1 --format='%s' > changelog.txt
+          printf 'Version code: %s\n\n' "$code" > release-notes.md
+          cat changelog.txt >> release-notes.md
+          sha256sum "$apk" > SHA256SUMS
+          gh release create "$tag" "$apk" SHA256SUMS changelog.txt --target "$GITHUB_SHA" --title "Ninja Gaiden Black $version" --notes-file release-notes.md --latest=false
+          jq -n --arg tag "$tag" --arg version "$version" --argjson code "$code" --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$apk" --arg sha "$(sha256sum "$apk" | cut -d' ' -f1)" --argjson size "$(stat -c%s "$apk")" --rawfile notes changelog.txt '{schema:1,tag:$tag,versionName:$version,versionCode:$code,url:$url,sha256:$sha,size:$size,notes:$notes}' > "$RUNNER_TEMP/update.json"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin updates >/dev/null; then
+            git fetch origin refs/heads/updates:refs/remotes/origin/updates
+            git worktree add --detach "$RUNNER_TEMP/ngb-updates" origin/updates
+            old=$(jq -er '.versionCode' "$RUNNER_TEMP/ngb-updates/update.json")
+            if (( old >= code )); then exit 0; fi
+          else
+            git worktree add --detach "$RUNNER_TEMP/ngb-updates" HEAD
+            git -C "$RUNNER_TEMP/ngb-updates" switch --orphan updates
+          fi
+          cp "$RUNNER_TEMP/update.json" "$RUNNER_TEMP/ngb-updates/update.json"
+          git -C "$RUNNER_TEMP/ngb-updates" add update.json
+          git -C "$RUNNER_TEMP/ngb-updates" commit -m "Publish update $tag"
+          git -C "$RUNNER_TEMP/ngb-updates" push origin HEAD:refs/heads/updates
+          gh release edit "$tag" --latest
