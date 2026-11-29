@@ -11,6 +11,9 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application android:label="Ninja Gaiden Black"
         android:icon="@mipmap/ic_launcher"
@@ -21,6 +24,8 @@
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <!-- simpleperf from the NDK can sample it (a release build stays unprofileable to other apps) -->
         <profileable android:shell="true" />
+        <provider android:name=".UpdateProvider" android:authorities="io.github.gamboozino.ngbrecomp.updates"
+            android:exported="false" android:grantUriPermissions="true" />
         <activity android:name=".NgbActivity"
             android:label="Ninja Gaiden Black"
             android:alwaysRetainTaskState="true"

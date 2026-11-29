@@ -26,6 +26,7 @@ public class NgbActivity extends SDLActivity {
     private volatile boolean mPickDone;
 
     private String mLib = "main";
+    private NgbUpdater updater;
 
     /* Started by relaunch: the library to run, and the variables the program that launched it left ("NAME=value",
      * each ended by a 0 byte, UTF-8), set before SDL loads the library and starts it. Only at that start: the activity
@@ -59,6 +60,23 @@ public class NgbActivity extends SDLActivity {
             setIntent(plain);
         }
         super.onCreate(state);
+        if ("main".equals(mLib)) updater = new NgbUpdater(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (updater != null) updater.resume();
+    }
+
+    @Override
+    protected void onPause() {
+        if (updater != null) updater.pause();
+        super.onPause();
+    }
+
+    public void checkForUpdates() {
+        runOnUiThread(() -> { if (updater != null) updater.check(true); });
     }
 
     @Override

@@ -21,6 +21,21 @@
 #endif
 
 #include "launcher.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#include <SDL_system.h>
+static void check_android_update(void) {
+    JNIEnv *env = SDL_AndroidGetJNIEnv();
+    jobject activity = SDL_AndroidGetActivity();
+    if (!env || !activity) return;
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID method = (*env)->GetMethodID(env, cls, "checkForUpdates", "()V");
+    if (method) (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, activity);
+}
+#endif
 #if defined(NGB_NV2A_VK)
 #include "nv2a_window.h"
 #endif
@@ -592,6 +607,10 @@ static void draw(SDL_Renderer *r, const NgbSettings *s, int sel)
     fill(r, 0, 94, LW, 2, red);
     draw_text(r, "NINJA GAIDEN BLACK", LW / 2, 18, 44, white, 1);
     draw_text(r, "Settings", LW / 2, 64, 22, grey, 1);
+#ifdef __ANDROID__
+    fill(r, LW - 205, 55, 190, 35, bar);
+    draw_text(r, "Check for updates", LW - 110, 63, 17, white, 1);
+#endif
 
     for (int row = 0; row < NROWS; row++) {
         const char *label;
@@ -679,6 +698,9 @@ int ngb_launcher_run(NgbSettings *s)
                 case SDLK_RIGHT: case SDLK_d: dir = 1; break;
                 case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE: act = 1; break;
                 case SDLK_ESCAPE: result = 0; break;
+#ifdef __ANDROID__
+                case SDLK_F5: check_android_update(); break;
+#endif
                 default: break;
                 }
                 break;
@@ -725,7 +747,32 @@ int ngb_launcher_run(NgbSettings *s)
                 if (row >= 0) sel = row;
                 break;
             }
+#ifdef __ANDROID__
+            case SDL_FINGERDOWN: {
+                int ww, wh;
+                float x, y;
+                SDL_GetWindowSize(win, &ww, &wh);
+                SDL_RenderWindowToLogical(r, (int)(ev.tfinger.x * ww), (int)(ev.tfinger.y * wh), &x, &y);
+                if (x >= LW - 205 && y >= 55 && y < 90) {
+                    check_android_update();
+                    break;
+                }
+                int row = row_at((int)y);
+                if (row >= 0) {
+                    sel = row;
+                    if (row >= ROW_START) act = 1;
+                    else dir = x < 600 ? -1 : 1;
+                }
+                break;
+            }
+#endif
             case SDL_MOUSEBUTTONDOWN: {
+#ifdef __ANDROID__
+                if (ev.button.x >= LW - 205 && ev.button.y >= 55 && ev.button.y < 90) {
+                    check_android_update();
+                    break;
+                }
+#endif
                 int row = row_at(ev.button.y);
                 if (row >= 0) {
                     sel = row;
