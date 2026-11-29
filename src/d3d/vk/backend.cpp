@@ -961,6 +961,21 @@ private:
     Reuse vc_reuse_, dc_reuse_;
     uint32_t reuse_hits_ = 0, reuse_misses_ = 0;   // (NGB_D3D_STATS)
     VkDeviceSize UploadReused(Reuse& r, const void* data, VkDeviceSize bytes, VkDeviceSize align);
+    // Reuse an already staged range only while its guest pages are provably unchanged
+    // and the upload ring is still in the same epoch. Converted/transient buffers fall back.
+    struct GeometryUpload {
+        const void* data = nullptr;
+        VkDeviceSize bytes = 0, at = 0;
+        uint64_t stamp = 0;
+        uint32_t epoch = ~0u;
+    };
+    std::array<GeometryUpload, 1024> geometry_cache_{};
+    const bool geometry_reuse_ = [] {
+        const char* e = std::getenv("NGB_D3D_GEOMETRY_CACHE");
+        return !e || *e != '0';
+    }();
+    uint64_t geometry_copied_ = 0, geometry_reused_ = 0;
+    VkDeviceSize UploadGeometry(const void* data, VkDeviceSize bytes, VkDeviceSize align);
 
     // images
     bool CreateImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels, bool depth,
@@ -1869,6 +1884,28 @@ VkDeviceSize VulkanBackend::UploadReused(Reuse& r, const void* data, VkDeviceSiz
     r.epoch = ring_epoch_;   // (after: the upload may have started the ring over)
     r.bytes.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + bytes);
     return r.at;
+}
+
+VkDeviceSize VulkanBackend::UploadGeometry(const void* data, VkDeviceSize bytes, VkDeviceSize align) {
+    uint64_t stamp = 0;
+    if (geometry_reuse_ && data && bytes >= 256 &&
+        nv2a_dirty_stamp(data, size_t(bytes), &stamp)) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+        const size_t key = size_t((addr >> 4) ^ (addr >> 14) ^ (bytes * 2654435761ull)) &
+                           (geometry_cache_.size() - 1);
+        auto& entry = geometry_cache_[key];
+        if (entry.epoch == ring_epoch_ && entry.data == data && entry.bytes == bytes &&
+            entry.stamp == stamp && !(entry.at & (align - 1))) {
+            if (stats_) geometry_reused_ += bytes;
+            return entry.at;
+        }
+        const VkDeviceSize at = Upload(data, bytes, align);
+        entry = {data, bytes, at, stamp, ring_epoch_};
+        if (stats_) geometry_copied_ += bytes;
+        return at;
+    }
+    if (stats_) geometry_copied_ += bytes;
+    return Upload(data, bytes, align);
 }
 
 bool VulkanBackend::CreateImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels,
@@ -4447,6 +4484,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         for (int i = 0; i < 8; i++)
             if ((fk.types >> (i * 2)) & 3) LightToView(s.lights[size_t(i)], s.transforms[2].data(), c.lt[i]);
     }
+    // Reserve the worst-case space for this entire draw. A mid-draw wrap can
+    // invalidate previously uploaded geometry as well as the uniform offsets.
+    const VkDeviceSize index_bytes = VkDeviceSize(a.index_count) * (a.index16 ? 2 : 4);
+    VkDeviceSize need = sizeof(s.vsc) + sizeof(c) + 2 * (ringAlign_ - 1);
+    for (uint32_t b = 0; b < a.buffer_count; ++b) need += VkDeviceSize(a.buffers[b].bytes) + 15;
+    if (a.index_count) need += index_bytes + 3;
+    if (need > kRingSize / 2) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "[D3D] draw exceeds upload ring capacity\n");
+        }
+        return;
+    }
+    if (ring_pos_ + need > kRingSize / 2) Submit();
     VkDeviceSize vc;
     if (points && !prog) {   // the point sizes for PointHlsl, in registers fixed function leaves unused
         auto v = s.vsc;
@@ -4515,10 +4567,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     // the vertices and indices
     VkDeviceSize voff[16];
-    for (uint32_t b = 0; b < a.buffer_count; b++) voff[b] = Upload(a.buffers[b].src, a.buffers[b].bytes, 16);
+    for (uint32_t b = 0; b < a.buffer_count; b++) voff[b] = UploadGeometry(a.buffers[b].src, a.buffers[b].bytes, 16);
     VkDeviceSize ioff = 0;
-    uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-    if (a.index_count) ioff = Upload(a.index_src, ibytes, 4);
+    if (a.index_count) ioff = UploadGeometry(a.index_src, index_bytes, 4);
     // an upload since the constants (theirs included) started the ring over: what they lie in is written over,
     // so again (the two from copies: UploadReused keeps its own)
     if (vc_reuse_.epoch != ring_epoch_ || dc_reuse_.epoch != ring_epoch_) {
@@ -5404,6 +5455,9 @@ void VulkanBackend::Present(const Surface& front) {
         syncs_ = stat_frames_ = 0;
         std::fprintf(stderr, "[D3D] constants reused %u, copied %u\n", reuse_hits_, reuse_misses_);
         reuse_hits_ = reuse_misses_ = 0;
+        std::fprintf(stderr, "[D3D] geometry uploads %.2f MiB copied, %.2f MiB reused\n",
+                     geometry_copied_ / 1048576.0, geometry_reused_ / 1048576.0);
+        geometry_copied_ = geometry_reused_ = 0;
         static const char* names[] = {"pipeline", "descriptors", "viewport", "scissor", "blend", "stencil"};
         for (unsigned i = 0; i < 6; ++i) {
             std::fprintf(stderr, "[D3D] state %s: %llu emitted, %llu elided\n", names[i],
