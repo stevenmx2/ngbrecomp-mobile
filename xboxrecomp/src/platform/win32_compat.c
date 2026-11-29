@@ -2158,11 +2158,17 @@ static int anon_map_fd(const char *name)
  * Reference architecture: hakuX hw/xbox/hle/uma/uma.c. */
 static AHardwareBuffer *s_guest_ahb;
 static size_t s_guest_ahb_size;
+static int s_guest_ahb_active;
 
 void *xbox_android_guest_ahb(size_t *size)
 {
-    *size = s_guest_ahb_size;
-    return s_guest_ahb;
+    *size = s_guest_ahb_active ? s_guest_ahb_size : 0;
+    return s_guest_ahb_active ? s_guest_ahb : NULL;
+}
+
+void xbox_android_guest_mapping_active(int active)
+{
+    s_guest_ahb_active = active;
 }
 
 static int ahb_backing_fd(AHardwareBuffer *ahb, volatile uint8_t *cpu, size_t size)
